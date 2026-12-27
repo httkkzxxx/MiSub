@@ -1,5 +1,6 @@
 import { urlsToClashProxies } from '../../../utils/url-to-clash.js';
 import { normalizeUnifiedTemplateModel } from '../template-model.js';
+import { getLoonVlessEncryptionParams } from '../vless-encryption.js';
 
 function quoteLoonValue(value) {
     if (value === undefined || value === null) return '';
@@ -17,6 +18,9 @@ function appendXhttpParams(extras, proxy) {
     const host = xhttpOpts.host || xhttpOpts.headers?.Host;
     if (host) extras.push(`host=${quoteLoonValue(host)}`);
     if (xhttpOpts.mode) extras.push(`xhttp-mode=${quoteLoonValue(xhttpOpts.mode)}`);
+    if (xhttpOpts['x-padding-bytes']) {
+        extras.push(`xhttp-padding-bytes=${quoteLoonValue(xhttpOpts['x-padding-bytes'])}`);
+    }
     if (xhttpOpts['x-padding-obfs-mode'] !== undefined) {
         extras.push(`xhttp-padding-obfs-mode=${Boolean(xhttpOpts['x-padding-obfs-mode'])}`);
     }
@@ -65,7 +69,7 @@ function buildProxyLine(proxy) {
         const extras = [];
         const plugin = proxy.plugin || '';
         const opts = proxy['plugin-opts'] || proxy.pluginOpts || {};
-        if (plugin === 'obfs-local' || proxy.obfs) {
+        if ((plugin === 'obfs-local' || plugin === 'obfs') && (opts.mode || proxy.obfs)) {
             extras.push(`obfs-name=${proxy.obfs || opts.mode}`);
             const host = proxy['obfs-host'] || opts.host;
             if (host) extras.push(`obfs-host=${host}`);
@@ -120,6 +124,7 @@ function buildProxyLine(proxy) {
             appendXhttpParams(extras, proxy);
         }
         if (proxy.flow) extras.push(`flow=${proxy.flow}`);
+        extras.push(...getLoonVlessEncryptionParams(proxy.encryption));
         const realityOpts = proxy['reality-opts'] || proxy.realityOpts;
         if (proxy.tls || sni !== undefined || realityOpts) extras.push('over-tls=true');
         if (realityOpts) {

@@ -12,6 +12,7 @@
 
 import { urlToClashProxy, urlsToClashProxies } from '../../utils/url-to-clash.js';
 import { getUniqueName } from './name-utils.js';
+import { getLoonVlessEncryptionParams } from './vless-encryption.js';
 import {
     POLICY_GROUPS,
     getBuiltinRules,
@@ -80,6 +81,9 @@ function appendXhttpParams(parts, proxy) {
     const host = xhttpOpts.host || xhttpOpts.headers?.Host;
     if (host) parts.push(`host=${loonQuote(host)}`);
     if (xhttpOpts.mode) parts.push(`xhttp-mode=${loonQuote(xhttpOpts.mode)}`);
+    if (xhttpOpts['x-padding-bytes']) {
+        parts.push(`xhttp-padding-bytes=${loonQuote(xhttpOpts['x-padding-bytes'])}`);
+    }
     if (xhttpOpts['x-padding-obfs-mode'] !== undefined) {
         parts.push(`xhttp-padding-obfs-mode=${Boolean(xhttpOpts['x-padding-obfs-mode'])}`);
     }
@@ -125,7 +129,7 @@ function clashProxyToLoonResult(proxy) {
         const plugin = proxy.plugin || '';
         const opts = proxy['plugin-opts'] || proxy.pluginOpts || {};
 
-        if (plugin === 'obfs-local' || proxy.obfs) {
+        if ((plugin === 'obfs-local' || plugin === 'obfs') && (opts.mode || proxy.obfs)) {
             parts.push(`obfs-name=${proxy.obfs || opts.mode}`);
             const host = proxy['obfs-host'] || opts.host;
             if (host) parts.push(`obfs-host=${loonQuote(host)}`);
@@ -168,6 +172,7 @@ function clashProxyToLoonResult(proxy) {
         if (proxy.flow) {
             parts.push(`flow=${loonQuote(proxy.flow)}`);
         }
+        parts.push(...getLoonVlessEncryptionParams(proxy.encryption));
 
         if (proxy.network) {
             parts.push(`transport=${proxy.network}`);
@@ -434,7 +439,7 @@ resource-parser = https://raw.githubusercontent.com/sub-store-org/Sub-Store/mast
 
     sections.push(`[Proxy Group]\n${proxyGroupLines.join('\n')}`);
 
-    const builtinRuleLines = getBuiltinRules(levelKey, 'loon');
+    const builtinRuleLines = getBuiltinRules(levelKey, 'loon', options);
     const ruleLines = [
         '# 基础分流',
         'IP-CIDR,127.0.0.0/8,DIRECT',

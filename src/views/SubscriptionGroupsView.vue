@@ -8,13 +8,13 @@
     import { useProfiles } from '../composables/useProfiles.js';
     import { useSubscriptionForms } from '../composables/useSubscriptionForms.js'; // Added
     import { useBulkImportLogic } from '../composables/useBulkImportLogic.js'; // Added
+    import { useAirportGroupActions } from '../composables/useAirportGroupActions.js';
     import SubscriptionPanel from '../components/subscriptions/SubscriptionPanel.vue';
     import Modal from '../components/forms/Modal.vue';
     import SubscriptionEditModal from '../components/modals/SubscriptionEditModal.vue';
     import { useToastStore } from '../stores/toast.js';
     import { useI18n } from '../i18n/index.js';
-    import { inferAirportRootDomain } from '../utils/airport-domain.js';
-    import { rememberDomainName } from '../utils/domain-name-memory.js';
+    import { createAirportGroupId } from '../utils/airport-identity.js';
     import {
         resolveSubscriptionStatusFilter,
         matchesSubscriptionStatus,
@@ -26,6 +26,12 @@
     const { t } = useI18n();
     const route = useRoute();
     const router = useRouter();
+
+    const persistenceEnabled = computed(() => {
+        const config = dataStore.settings || {};
+        const capabilities = config.capabilities || {};
+        return capabilities.available === true && config.enableNodePersistence === true;
+    });
 
     // State
     // State
@@ -93,33 +99,10 @@
     const previewSubscriptionName = ref('');
     const previewSubscriptionUrl = ref('');
 
-    // 一键重命名整个折叠组：用「识别名 + 两位序号」避免重名（同机场多账号场景）
-    const handleRenameGroup = (ids, baseName) => {
-        const base = String(baseName || '').trim();
-        if (!base || !Array.isArray(ids) || ids.length === 0) return;
-
-        const pad = String(ids.length).length;
-        let renamed = 0;
-
-        ids.forEach((id, index) => {
-            const targetSub = subscriptions.value.find((s) => s.id === id);
-            if (!targetSub) return;
-            const seq = String(index + 1).padStart(pad, '0');
-            // 单个订阅时不需要序号
-            const newName = ids.length > 1 ? `${base} ${seq}` : base;
-            if (targetSub.name === newName) return;
-            updateSubscription({ ...targetSub, name: newName });
-            renamed++;
-        });
-
-        if (renamed > 0) {
-            // 记住「域名 -> 机场名」，下次同域名的订阅可直接套用
-            const first = subscriptions.value.find((s) => s.id === ids[0]);
-            const dom = first ? inferAirportRootDomain(first.url) : '';
-            if (dom) rememberDomainName(dom, base);
-            showToast(t('subscriptions.groupRenamed', { name: base, count: renamed }), 'success');
-        }
-    };
+    const { renameGroup, setGroupIdentity, resetIdentity } = useAirportGroupActions({
+        subscriptions,
+        updateSubscription,
+    });
 
     // 应用识别到的机场名（来自订阅响应头 / 官网标题）
     const handleApplyDetectedName = (subscriptionId, name) => {
@@ -128,10 +111,13 @@
         // useSubscriptions 的 updateSubscription 接收「完整订阅对象」而非 (id, patch)
         const targetSub = subscriptions.value.find((s) => s.id === subscriptionId);
         if (!targetSub) return;
-        updateSubscription({ ...targetSub, name: target });
-        // 记住「域名 -> 机场名」，下次同域名的订阅可直接套用
-        const dom = inferAirportRootDomain(targetSub.url);
-        if (dom) rememberDomainName(dom, target);
+        updateSubscription({
+            ...targetSub,
+            airportIdentity: {
+                groupId: targetSub.airportIdentity?.groupId || createAirportGroupId(),
+                name: target,
+            },
+        });
         showToast(t('subscriptions.nameApplied', { name: target }), 'success');
     };
 
@@ -242,7 +228,11 @@
             @qrcode="handleQRCode"
             @update-search="subscriptionSearchQuery = $event"
             @applyDetectedName="handleApplyDetectedName"
-            @rename-group="handleRenameGroup"
+            @rename-group="renameGroup"
+            @assign-airport-group="setGroupIdentity"
+            @split-airport-group="setGroupIdentity"
+            @reset-group="resetIdentity"
+            :persistence-enabled="persistenceEnabled"
         >
             <!-- Slot removed as user requested button move to dropdown -->
         </SubscriptionPanel>
@@ -252,6 +242,7 @@
             v-model:show="showSubModal"
             :is-new="isNewSubscription"
             :editing-subscription="editingSubscription"
+            :persistence-enabled="persistenceEnabled"
             @confirm="handleSaveSubscription"
         />
 
@@ -276,6 +267,7 @@
             :show="showBulkImportModal"
             @update:show="showBulkImportModal = $event"
             @import="(txt, tag) => handleBulkImport(txt, tag)"
+            @files-imported="(nodes, group) => addNodesFromBulk(nodes, group)"
         />
 
         <NodePreviewModal

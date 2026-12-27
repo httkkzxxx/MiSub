@@ -4,6 +4,7 @@
 
 import { extractNodeMetadata } from '../modules/utils/metadata-extractor.js';
 import { isLocalProxyEndpoint } from './node-utils.js';
+import { parseXhttpExtra, applyDownloadInheritanceGuard } from './xhttp-extra.js';
 
 const VIRTUAL_INFO_NODE_PASSWORD = '00000000-0000-0000-0000-000000000000';
 
@@ -95,6 +96,10 @@ function parseHostPort(hostPort) {
     }
 
     const parts = hostPort.split(':');
+    if (parts.length > 2 && parts[0] === '') {
+        const port = parseInt(parts[parts.length - 1]) || 443;
+        return { server: parts.slice(0, -1).join(':'), port };
+    }
     return {
         server: parts[0],
         port: parseInt(parts[1]) || 443,
@@ -126,6 +131,11 @@ function parseVlessUrl(url) {
             serverPart = serverPart.substring(0, hashIndex);
         }
 
+        if (/^[0-9a-f:]+$/i.test(serverPart) && serverPart.split(':').length > 2) {
+            const lastColon = serverPart.lastIndexOf(':');
+            serverPart = `[${serverPart.slice(0, lastColon)}]:${serverPart.slice(lastColon + 1)}`;
+        }
+
         const { server, port } = parseHostPort(serverPart);
         const params = parseQueryParams(url);
         const name = extractName(url);
@@ -137,6 +147,10 @@ function parseVlessUrl(url) {
             port,
             uuid,
         };
+
+        if (params.has('encryption')) {
+            proxy.encryption = params.get('encryption');
+        }
 
         // 网络类型
         const network = params.get('type') || 'tcp';
@@ -153,6 +167,22 @@ function parseVlessUrl(url) {
             }
             if (Object.keys(wsOpts).length > 0) {
                 proxy['ws-opts'] = wsOpts;
+            }
+        }
+
+        // H2 (HTTP/2) 配置：path / host 与 ws 同名参数，格式与 vmess 解析保持一致
+        if (network === 'h2') {
+            const h2Opts = {};
+            if (params.get('path')) h2Opts.path = params.get('path');
+            if (params.get('host')) {
+                h2Opts.host = params
+                    .get('host')
+                    .split(',')
+                    .map((host) => host.trim())
+                    .filter(Boolean);
+            }
+            if (Object.keys(h2Opts).length > 0) {
+                proxy['h2-opts'] = h2Opts;
             }
         }
 
@@ -182,46 +212,27 @@ function parseVlessUrl(url) {
                 xhttpOpts.mode = params.get('mode');
             }
 
-            /*
-             * Xray XHTTP 分享链接中的高级参数通常保存在 extra JSON 中：
-             *
-             * extra={
-             *   "xPaddingObfsMode": true,
-             *   "xPaddingMethod": "tokenish",
-             *   "xPaddingPlacement": "queryInHeader",
-             *   "xPaddingHeader": "...",
-             *   "xPaddingKey": "..."
-             * }
-             *
-             * 转换为 Mihomo / Clash Meta 的 xhttp-opts 字段。
-             */
-            const extraRaw = params.get('extra');
-
-            if (extraRaw) {
+            const extraParam = params.get('extra');
+            if (extraParam) {
                 try {
-                    const extra = JSON.parse(extraRaw);
-
-                    if (Object.prototype.hasOwnProperty.call(extra, 'xPaddingObfsMode')) {
-                        xhttpOpts['x-padding-obfs-mode'] = extra.xPaddingObfsMode;
-                    }
-
-                    if (Object.prototype.hasOwnProperty.call(extra, 'xPaddingMethod')) {
-                        xhttpOpts['x-padding-method'] = extra.xPaddingMethod;
-                    }
-
-                    if (Object.prototype.hasOwnProperty.call(extra, 'xPaddingPlacement')) {
-                        xhttpOpts['x-padding-placement'] = extra.xPaddingPlacement;
-                    }
-
-                    if (Object.prototype.hasOwnProperty.call(extra, 'xPaddingHeader')) {
-                        xhttpOpts['x-padding-header'] = extra.xPaddingHeader;
-                    }
-
-                    if (Object.prototype.hasOwnProperty.call(extra, 'xPaddingKey')) {
-                        xhttpOpts['x-padding-key'] = extra.xPaddingKey;
+                    const extraFields = parseXhttpExtra(JSON.parse(extraParam));
+                    const { headers: extraHeaders, ...rest } = extraFields;
+                    Object.assign(xhttpOpts, rest);
+                    // URL 的 host 参数是分享链接的显式声明，优先级高于 extra 里的同名头；
+                    // HTTP 头名大小写不敏感，小写 host 也要让位，避免同一头出现两份。
+                    if (extraHeaders) {
+                        const mergedHeaders = { ...extraHeaders };
+                        if (xhttpOpts.headers?.Host) {
+                            for (const key of Object.keys(mergedHeaders)) {
+                                if (key.toLowerCase() === 'host') {
+                                    delete mergedHeaders[key];
+                                }
+                            }
+                        }
+                        xhttpOpts.headers = { ...mergedHeaders, ...(xhttpOpts.headers || {}) };
                     }
                 } catch (e) {
-                    // extra 非法时不能让整个订阅转换失败
+                    // extra 非法时不能让整个订阅转换失败。
                     console.warn('[MiSub] XHTTP extra 参数解析失败:', e);
                 }
             }
@@ -264,6 +275,15 @@ function parseVlessUrl(url) {
             if (params.get('pbk')) realityOpts['public-key'] = params.get('pbk');
             if (params.get('sid')) realityOpts['short-id'] = params.get('sid');
             if (params.get('spx')) realityOpts['spider-x'] = params.get('spx');
+            const sxm =
+                params.get('support-x25519mlkem768') ||
+                params.get('support_x25519mlkem768') ||
+                params.get('sxm');
+            if (sxm === '0' || sxm === 'false') {
+                // 显式禁用
+            } else if (sxm === '1' || sxm === 'true') {
+                realityOpts['support-x25519mlkem768'] = true;
+            }
             if (Object.keys(realityOpts).length > 0) {
                 proxy['reality-opts'] = realityOpts;
             }
@@ -294,6 +314,12 @@ function parseVlessUrl(url) {
         if (params.get('flow')) {
             proxy.flow = params.get('flow');
         }
+        
+        // VLESS Encryption（mlkem768x25519plus）
+        const encryption = params.get('encryption');
+        if (encryption && encryption !== 'none') {
+            proxy.encryption = encryption;
+        }
 
         // ALPN
         if (params.get('alpn')) {
@@ -303,6 +329,14 @@ function parseVlessUrl(url) {
         // [重要] dialer-proxy 链式代理
         if (params.get('dp')) {
             proxy['dialer-proxy'] = params.get('dp');
+        }
+
+        const xhttpOpts = proxy['xhttp-opts'];
+        if (xhttpOpts) {
+            const upstreamPublicKey = proxy['reality-opts'] && proxy['reality-opts']['public-key'];
+            applyDownloadInheritanceGuard(xhttpOpts, {
+                upstreamReality: typeof upstreamPublicKey === 'string' && upstreamPublicKey !== '',
+            });
         }
 
         return proxy;
@@ -369,6 +403,22 @@ function parseTrojanUrl(url) {
             }
         }
 
+        // H2 (HTTP/2) 配置：path / host 与 ws 同名参数，格式与 vmess 解析保持一致
+        if (network === 'h2') {
+            const h2Opts = {};
+            if (params.get('path')) h2Opts.path = params.get('path');
+            if (params.get('host')) {
+                h2Opts.host = params
+                    .get('host')
+                    .split(',')
+                    .map((host) => host.trim())
+                    .filter(Boolean);
+            }
+            if (Object.keys(h2Opts).length > 0) {
+                proxy['h2-opts'] = h2Opts;
+            }
+        }
+
         // gRPC 配置
         if (network === 'grpc') {
             const grpcOpts = {};
@@ -402,6 +452,28 @@ function parseTrojanUrl(url) {
         // [重要] dialer-proxy 链式代理
         if (params.get('dp')) {
             proxy['dialer-proxy'] = params.get('dp');
+        }
+
+        // Reality 配置 (支持 Trojan Reality)
+        const security = params.get('security');
+        if (security === 'reality') {
+            proxy.tls = true;
+            const realityOpts = {};
+            if (params.get('pbk')) realityOpts['public-key'] = params.get('pbk');
+            if (params.get('sid')) realityOpts['short-id'] = params.get('sid');
+            if (params.get('spx')) realityOpts['spider-x'] = params.get('spx');
+            const sxm =
+                params.get('support-x25519mlkem768') ||
+                params.get('support_x25519mlkem768') ||
+                params.get('sxm');
+            if (sxm === '0' || sxm === 'false') {
+                // 显式禁用
+            } else if (sxm === '1' || sxm === 'true') {
+                realityOpts['support-x25519mlkem768'] = true;
+            }
+            if (Object.keys(realityOpts).length > 0) {
+                proxy['reality-opts'] = realityOpts;
+            }
         }
 
         return proxy;
@@ -541,7 +613,7 @@ function parseSsPlugin(pluginStr) {
     if (!pluginStr) return null;
     // 插件参数内部通常用分号分隔
     const parts = pluginStr.split(';');
-    const name = parts[0];
+    const name = parts[0] === 'obfs-local' ? 'obfs' : parts[0];
     const opts = {};
     for (let i = 1; i < parts.length; i++) {
         const item = parts[i];
@@ -551,7 +623,9 @@ function parseSsPlugin(pluginStr) {
             // 布尔值标识位，例如 "tls"
             opts[item] = true;
         } else {
-            const key = item.substring(0, eqIndex);
+            let key = item.substring(0, eqIndex);
+            if (name === 'obfs' && key === 'obfs') key = 'mode';
+            if (name === 'obfs' && key === 'obfs-host') key = 'host';
             let val = item.substring(eqIndex + 1);
             // 处理 SIP002 转义：\= -> =, \; -> ;, \? -> ?
             val = val
@@ -668,23 +742,29 @@ function parseSsUrl(url) {
                 if (obfsMode) proxy['plugin-opts'].mode = obfsMode;
                 if (obfsHost) proxy['plugin-opts'].host = obfsHost;
 
-                // 协议兼容性映射 (TLS / Host)
+                // obfs 的 TLS 是混淆，不能生成普通 TLS 配置。
                 if (
-                    pluginDetails.opts.tls ||
-                    pluginDetails.opts.mode?.includes('tls') ||
-                    pluginDetails.opts.security === 'tls'
+                    pluginDetails.name !== 'obfs' &&
+                    (pluginDetails.opts.tls ||
+                        pluginDetails.opts.mode?.includes('tls') ||
+                        pluginDetails.opts.security === 'tls')
                 ) {
                     proxy.tls = true;
                 }
-                if (pluginDetails.opts.host) {
+                // v2ray-plugin 的 host 是 WebSocket Host，可映射为 SNI；
+                // obfs 的 obfs-host 只是混淆域名，与 TLS/SNI 无关，不能写进 sni。
+                if (pluginDetails.opts.host && pluginDetails.name !== 'obfs') {
                     proxy.sni = pluginDetails.opts.host;
                     proxy.servername = pluginDetails.opts.host;
                 }
             }
         }
 
-        // UDP
-        // proxy.udp = true;
+        const uot = params.get('uot');
+        if (uot === '1' || uot === 'true') {
+            proxy.udp = true;
+            proxy['udp-over-tcp'] = true;
+        }
 
         return proxy;
     } catch (e) {
@@ -737,10 +817,11 @@ function parseHysteria2Url(url) {
             auth: password,
         };
 
-        // SNI
-        if (params.get('sni')) {
-            proxy.servername = params.get('sni');
-            proxy.sni = params.get('sni');
+        // SNI（兼容 Shadowrocket 的 peer 参数）
+        const sniParam = params.get('sni') || params.get('peer');
+        if (sniParam) {
+            proxy.servername = sniParam;
+            proxy.sni = sniParam;
         }
 
         // Skip cert verify
@@ -754,6 +835,10 @@ function parseHysteria2Url(url) {
             proxy['handshake-timeout'] = parseInt(handshakeTimeout, 10);
         }
 
+        // 证书指纹固定（兼容 pinSHA256 / hpkp / fingerprint），自签证书场景必需
+        const pinParam = params.get('pinSHA256') || params.get('hpkp') || params.get('fingerprint');
+        if (pinParam) proxy.fingerprint = pinParam;
+
         // Obfs
         if (params.get('obfs')) {
             proxy.obfs = params.get('obfs');
@@ -765,8 +850,12 @@ function parseHysteria2Url(url) {
         if (params.get('ports') || params.get('mport')) {
             proxy.ports = params.get('ports') || params.get('mport');
         }
+        if (params.get('hop-interval')) proxy['hop-interval'] = params.get('hop-interval');
         if (params.get('up')) proxy.up = params.get('up');
         if (params.get('down')) proxy.down = params.get('down');
+        // 兼容 Shadowrocket / v2rayN 的 upmbps / downmbps
+        if (!proxy.up && params.get('upmbps')) proxy.up = `${params.get('upmbps')} Mbps`;
+        if (!proxy.down && params.get('downmbps')) proxy.down = `${params.get('downmbps')} Mbps`;
         const fastOpen = params.get('fast_open') || params.get('fast-open');
         if (fastOpen === '1' || fastOpen === 'true') {
             proxy['fast-open'] = true;
@@ -1212,15 +1301,17 @@ function parseAnytlsUrl(url) {
  * @param {string} url - HTTPS URL
  * @returns {Object|null} Clash 代理对象
  */
-function parseHttpsUrl(url) {
+function parseHttpsUrl(url, isTls = true) {
     try {
         // https://username:password@server:port?params#name
-        const body = url.substring(8);
+        const body = url.substring(isTls ? 8 : 7);
         const atIndex = body.indexOf('@');
-        if (atIndex === -1) return null;
-
-        let userInfo = body.substring(0, atIndex);
-        let serverPart = body.substring(atIndex + 1);
+        let userInfo = '';
+        let serverPart = body;
+        if (atIndex !== -1) {
+            userInfo = body.substring(0, atIndex);
+            serverPart = body.substring(atIndex + 1);
+        }
 
         const queryIndex = serverPart.indexOf('?');
         const hashIndex = serverPart.indexOf('#');
@@ -1246,12 +1337,13 @@ function parseHttpsUrl(url) {
 
         const proxy = {
             name: name || `HTTPS-${server}`,
-            type: 'https',
+            type: 'http',
             server,
             port,
             username,
             password,
         };
+        if (isTls) proxy.tls = true;
 
         if (params.get('sni')) {
             proxy.servername = params.get('sni');
@@ -1281,7 +1373,9 @@ function parseHttpsUrl(url) {
 function parseSocks5Url(url) {
     try {
         // socks5://username:password@server:port?tls=1#name
-        const body = url.substring(9);
+        // 233boy 用的是 socks://（8 字符），socks5:// 是 9 字符，按 :// 位置截取才能两种都对。
+        const schemeEnd = url.indexOf('://');
+        const body = url.substring(schemeEnd + 3);
         const atIndex = body.indexOf('@');
         if (atIndex === -1) return null;
 
@@ -1299,6 +1393,15 @@ function parseSocks5Url(url) {
         const { server, port } = parseHostPort(serverPart);
         const params = parseQueryParams(url);
         const name = extractName(url);
+
+        // 233boy 的 Socks 链接把 user:pass 整体做了 base64（socks://<base64(user:pass)>@...），
+        // 这种 userInfo 里没有明文冒号，先 base64 解码再拆分；解不开或解完没有冒号就按原样处理。
+        if (userInfo && userInfo.indexOf(':') === -1) {
+            const decoded = base64Decode(userInfo);
+            if (decoded && decoded !== userInfo && decoded.indexOf(':') !== -1) {
+                userInfo = decoded;
+            }
+        }
 
         let username = '';
         let password = '';
@@ -1444,6 +1547,33 @@ function parseSsdUrl(url) {
 export function urlToClashProxy(url) {
     if (!url || typeof url !== 'string') return null;
 
+    if (/^mierus:\/\//i.test(url)) {
+        try {
+            const body = url.slice(url.indexOf('//') + 2);
+            const hashIndex = body.indexOf('#');
+            const beforeHash = hashIndex < 0 ? body : body.slice(0, hashIndex);
+            const queryIndex = beforeHash.indexOf('?');
+            const authority = queryIndex < 0 ? beforeHash : beforeHash.slice(0, queryIndex);
+            const query = new URLSearchParams(queryIndex < 0 ? '' : beforeHash.slice(queryIndex + 1));
+            let server;
+            let port;
+            if (authority.startsWith('[')) {
+                const end = authority.indexOf(']');
+                server = authority.slice(1, end);
+                port = Number(authority.slice(end + 2));
+            } else {
+                const split = authority.lastIndexOf(':');
+                server = authority.slice(0, split);
+                port = Number(authority.slice(split + 1));
+            }
+            const proxy = { name: extractName(url) || `Mieru-${server}`, type: 'mieru', server, port };
+            for (const key of ['username', 'password', 'transport', 'handshake-mode', 'profile']) if (query.has(key)) proxy[key] = query.get(key);
+            for (const key of ['udp', 'multiplexing']) if (query.has(key)) proxy[key] = query.get(key) === 'true';
+            if (query.has('mtu')) proxy.mtu = Number(query.get('mtu'));
+            return proxy;
+        } catch { return null; }
+    }
+
     const lowerUrl = url.toLowerCase();
 
     if (lowerUrl.startsWith('vless://')) {
@@ -1470,7 +1600,10 @@ export function urlToClashProxy(url) {
         return parseAnytlsUrl(url);
     } else if (lowerUrl.startsWith('https://')) {
         return parseHttpsUrl(url);
-    } else if (lowerUrl.startsWith('socks5://')) {
+    } else if (lowerUrl.startsWith('http://')) {
+        return parseHttpsUrl(url, false);
+    } else if (lowerUrl.startsWith('socks5://') || lowerUrl.startsWith('socks://')) {
+        // 233boy 生成的 Socks 链接用的是 socks://（不带 5），也要认。
         return parseSocks5Url(url);
     }
 
@@ -1512,6 +1645,14 @@ export function urlsToClashProxies(urls, options = {}) {
 
             if (options.skipCertVerify) proxy['skip-cert-verify'] = true;
 
+            if (options.supportX25519mlkem768 !== undefined && proxy['reality-opts']) {
+                if (options.supportX25519mlkem768) {
+                    proxy['reality-opts']['support-x25519mlkem768'] = true;
+                } else {
+                    delete proxy['reality-opts']['support-x25519mlkem768'];
+                }
+            }
+
             // [智能增强] 注入元数据
             proxy.metadata = extractNodeMetadata(proxy.name);
 
@@ -1530,6 +1671,46 @@ export function urlsToClashProxies(urls, options = {}) {
         .filter(
             (proxy) => proxy !== null && (isVirtualInfoProxy(proxy) || !isLocalProxyEndpoint(proxy))
         );
+}
+
+/**
+ * 将 WireGuard 节点的本地地址收敛为 Clash/Mihomo 的字段形状。
+ *
+ * parseWireguardUrl 用数组保存 address 的多地址与 CIDR（供 sing-box 的 local_address
+ * 和 clash-to-url 往返使用），但 Clash/Mihomo 的 ip / ipv6 是字符串字段，输出配置前
+ * 需各取一个地址，否则内核校验报：
+ * `proxy N: 'ip' expected type 'string', got unconvertible type '[]interface {}'`
+ * @param {Object} proxy - Clash 代理对象
+ * @returns {Object} ip / ipv6 为字符串的代理对象；无需处理时原样返回
+ */
+export function normalizeWireGuardLocalAddresses(proxy) {
+    if (!proxy || typeof proxy !== 'object') return proxy;
+    if (String(proxy.type || '').toLowerCase() !== 'wireguard') return proxy;
+    if (!Array.isArray(proxy.ip) && !Array.isArray(proxy.ipv6)) return proxy;
+
+    const collect = (value) =>
+        (Array.isArray(value) ? value : value ? [value] : [])
+            .filter((item) => typeof item === 'string' || typeof item === 'number')
+            .map((item) => String(item).trim())
+            // 不带前缀时内核按 /32、/128 处理；纯地址形式在各 Clash 系客户端兼容性最好
+            .map((item) => item.replace(/\/\d+$/, ''))
+            .filter(Boolean);
+    const addresses = [...collect(proxy.ip), ...collect(proxy.ipv6)];
+
+    const normalized = { ...proxy };
+    const ipv4 = addresses.find((item) => !item.includes(':'));
+    const ipv6 = addresses.find((item) => item.includes(':'));
+    if (ipv4) {
+        normalized.ip = ipv4;
+    } else {
+        delete normalized.ip;
+    }
+    if (ipv6) {
+        normalized.ipv6 = ipv6;
+    } else {
+        delete normalized.ipv6;
+    }
+    return normalized;
 }
 
 /**

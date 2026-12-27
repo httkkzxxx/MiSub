@@ -80,6 +80,26 @@ async function safeKvGet(kv, key) {
     }
 }
 
+/**
+ * Read the admin password from KV without converting a storage outage to a missing key.
+ * @param {Object} env
+ * @returns {Promise<string|null>}
+ */
+async function getAdminPasswordFromKv(env) {
+    const kv = getKV(env);
+    if (!kv) return null;
+    try {
+        return await kv.get('SYSTEM_ADMIN_PASSWORD');
+    } catch (error) {
+        if (isStorageUnavailableError(error)) {
+            console.warn(
+                `[Auth Storage] KV get failed for SYSTEM_ADMIN_PASSWORD: ${error.message}`
+            );
+        }
+        throw error;
+    }
+}
+
 async function safeKvPut(kv, key, value) {
     if (!kv) return false;
     try {
@@ -170,8 +190,9 @@ export async function getAdminPassword(env) {
 
     const kv = getKV(env);
     if (kv) {
-        const kvPassword = await safeKvGet(kv, 'SYSTEM_ADMIN_PASSWORD');
+        const kvPassword = await getAdminPasswordFromKv(env);
         if (kvPassword) return String(kvPassword).trim();
+        return 'admin';
     }
 
     return 'admin';
@@ -244,6 +265,9 @@ export async function isUsingDefaultPassword(env) {
  * @param {string} newPassword - 新密码
  */
 export async function setAdminPassword(env, newPassword) {
+    if (getRuntimeEnvValue(env, 'ADMIN_PASSWORD')) {
+        throw new Error('当前部署通过环境变量 ADMIN_PASSWORD 设置密码，请在平台控制台修改该变量');
+    }
     const kv = getKV(env);
     if (!kv) {
         throw new Error('当前部署未绑定 KV，请在平台控制台通过环境变量 ADMIN_PASSWORD 修改密码');
@@ -489,33 +513,6 @@ export function log(level, message, data = null) {
 }
 
 /**
- * 获取回调令牌
- * @param {Object} env - Cloudflare环境对象
- * @returns {Promise<string>} 回调令牌
- */
-export async function getCallbackToken(env) {
-    const secret = env.COOKIE_SECRET || 'default-callback-secret';
-    const encoder = new TextEncoder();
-    const keyData = encoder.encode(secret);
-    const cryptoKey = await crypto.subtle.importKey(
-        'raw',
-        keyData,
-        { name: 'HMAC', hash: 'SHA-256' },
-        false,
-        ['sign']
-    );
-    const signature = await crypto.subtle.sign(
-        'HMAC',
-        cryptoKey,
-        encoder.encode('callback-static-data')
-    );
-    return Array.from(new Uint8Array(signature))
-        .map((b) => b.toString(16).padStart(2, '0'))
-        .join('')
-        .slice(0, 16);
-}
-
-/**
  * 处理配置的向后兼容性，确保新的前缀配置结构存在
  * @param {Object} config - 原始配置对象
  * @returns {Object} - 处理后的配置对象
@@ -671,9 +668,27 @@ export async function readJsonWithLimit(request, limitBytes = JSON_BODY_LIMITS.n
  * @param {number} status - HTTP状态码 (默认500)
  * @returns {Response}
  */
+// 未显式给出错误码时按状态码归类：4xx 也标成 INTERNAL_ERROR 会误导排查与上报
+const ERROR_CODE_BY_STATUS = {
+    400: 'BAD_REQUEST',
+    401: 'UNAUTHORIZED',
+    403: 'FORBIDDEN',
+    404: 'NOT_FOUND',
+    405: 'METHOD_NOT_ALLOWED',
+    409: 'CONFLICT',
+    413: 'PAYLOAD_TOO_LARGE',
+    429: 'RATE_LIMITED',
+    500: 'INTERNAL_ERROR',
+    501: 'NOT_IMPLEMENTED',
+    502: 'BAD_GATEWAY',
+    503: 'SERVICE_UNAVAILABLE',
+    504: 'GATEWAY_TIMEOUT',
+};
+
 export function createErrorResponse(error, status = 500) {
     let message = 'Internal Server Error';
-    let code = 'INTERNAL_ERROR';
+    let code =
+        ERROR_CODE_BY_STATUS[status] || (status >= 500 ? 'INTERNAL_ERROR' : 'REQUEST_FAILED');
     let details = null;
 
     if (error instanceof APIError) {
@@ -711,6 +726,27 @@ export function migrateProfileIds(profiles) {
     for (const p of profiles) {
         if (p.id && p.id.startsWith('profile_')) {
             p.id = p.id.slice('profile_'.length);
+            migrated = true;
+        }
+    }
+    return migrated;
+}
+
+/**
+ * 为存量订阅组补齐 linkId（= 原 id）
+ *
+ * 升级前对外链接形如 /{profileToken}/{id}。补齐 linkId 后主键不再直接参与路由，
+ * 而旧链接因为 linkId 恰等于原 id 继续可用——真正做到“升级不断链”。
+ * 幂等：已有 linkId 的组不会被覆盖（重置过的组必须保留新值）。
+ * @param {Array} profiles - 订阅组列表
+ * @returns {boolean} 是否发生了迁移
+ */
+export function migrateProfileLinkIds(profiles) {
+    if (!Array.isArray(profiles)) return false;
+    let migrated = false;
+    for (const p of profiles) {
+        if (p && p.id && !p.linkId) {
+            p.linkId = p.id;
             migrated = true;
         }
     }
