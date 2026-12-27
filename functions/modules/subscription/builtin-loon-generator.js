@@ -73,6 +73,32 @@ function getIconByNodeName(name) {
     return null;
 }
 
+function appendXhttpParams(parts, proxy) {
+    const xhttpOpts = proxy['xhttp-opts'] || proxy.xhttpOpts;
+    if (!xhttpOpts) return;
+    if (xhttpOpts.path) parts.push(`path=${loonQuote(xhttpOpts.path)}`);
+    const host = xhttpOpts.host || xhttpOpts.headers?.Host;
+    if (host) parts.push(`host=${loonQuote(host)}`);
+    if (xhttpOpts.mode) parts.push(`xhttp-mode=${loonQuote(xhttpOpts.mode)}`);
+    if (xhttpOpts['x-padding-obfs-mode'] !== undefined) {
+        parts.push(`xhttp-padding-obfs-mode=${Boolean(xhttpOpts['x-padding-obfs-mode'])}`);
+    }
+    if (xhttpOpts['x-padding-placement']) {
+        parts.push(`xhttp-padding-placement=${loonQuote(xhttpOpts['x-padding-placement'])}`);
+    }
+    if (xhttpOpts['x-padding-key']) {
+        parts.push(
+            `xhttp-padding-key="${String(xhttpOpts['x-padding-key']).replace(/"/g, '\\"')}"`
+        );
+    }
+    if (xhttpOpts['x-padding-header']) {
+        parts.push(`xhttp-padding-header=${loonQuote(xhttpOpts['x-padding-header'])}`);
+    }
+    if (xhttpOpts['x-padding-method']) {
+        parts.push(`xhttp-padding-method=${loonQuote(xhttpOpts['x-padding-method'])}`);
+    }
+}
+
 /**
  * 将 Clash 代理对象转换为 Loon [Proxy] 行
  */
@@ -128,6 +154,9 @@ function clashProxyToLoonResult(proxy) {
             const wsOpts = proxy['ws-opts'] || proxy.wsOpts;
             if (wsOpts?.path) parts.push(`path=${loonQuote(wsOpts.path)}`);
             if (wsOpts?.headers?.Host) parts.push(`host=${loonQuote(wsOpts.headers.Host)}`);
+        } else if (proxy.network === 'xhttp') {
+            parts.push('transport=xhttp');
+            appendXhttpParams(parts, proxy);
         }
         appendTlsParams(parts, proxy);
     } else if (type === 'vless') {
@@ -152,10 +181,7 @@ function clashProxyToLoonResult(proxy) {
                 if (grpcOpts?.['grpc-service-name'])
                     parts.push(`grpc-service-name=${loonQuote(grpcOpts['grpc-service-name'])}`);
             } else if (proxy.network === 'xhttp') {
-                const xhttpOpts = proxy['xhttp-opts'] || proxy.xhttpOpts;
-                if (xhttpOpts?.path) parts.push(`path=${loonQuote(xhttpOpts.path)}`);
-                if (xhttpOpts?.host) parts.push(`host=${loonQuote(xhttpOpts.host)}`);
-                if (xhttpOpts?.mode) parts.push(`mode=${loonQuote(xhttpOpts.mode)}`);
+                appendXhttpParams(parts, proxy);
             }
         } else {
             // VLESS 官方文档中常用 transport=tcp
@@ -188,6 +214,9 @@ function clashProxyToLoonResult(proxy) {
             const wsOpts = proxy['ws-opts'] || proxy.wsOpts;
             if (wsOpts?.path) parts.push(`path=${loonQuote(wsOpts.path)}`);
             if (wsOpts?.headers?.Host) parts.push(`host=${loonQuote(wsOpts.headers.Host)}`);
+        } else if (proxy.network === 'xhttp') {
+            parts.push('transport=xhttp');
+            appendXhttpParams(parts, proxy);
         }
         appendTlsParams(parts, proxy);
     } else if (type === 'hysteria2' || type === 'hy2') {
